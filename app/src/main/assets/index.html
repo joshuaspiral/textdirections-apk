@@ -33,6 +33,8 @@
   li::before{content:counter(s);position:absolute;left:0;top:12px;width:34px;height:34px;border:2px solid #000;text-align:center;font-weight:700;line-height:30px;font-size:16px}
   li.done{text-decoration:line-through}
   li.done::before{background:#000;color:#fff;text-decoration:none}
+  li.current{border:3px solid #000;padding-left:41px;font-weight:700}
+  li.current::before{background:#000;color:#fff}
   .dist{display:block;font-size:16px;font-weight:700;margin-top:2px}
   .hint{font-size:15px;margin-top:10px}
   details{margin-top:20px;border-top:2px solid #000;padding-top:10px}
@@ -77,7 +79,7 @@
 <div id="status" role="status" aria-live="polite"></div>
 <div id="summary"></div>
 <ol id="steps"></ol>
-<p class="hint" id="hint" hidden>Tap a step to mark it done.</p>
+<p class="hint" id="hint" hidden>Tap a step to mark it done. Volume up: next step. Volume down: previous step.</p>
 
 <details id="hist">
   <summary>Recent routes</summary>
@@ -122,7 +124,13 @@
 
   async function geocode(q, bias){
     const m = q.match(COORD);                       // allow raw "lat, lon"
-    if (m) return { lat:+m[1], lon:+m[2], label:`${m[1]}, ${m[2]}` };
+    if (m) {
+      const lat = +m[1], lon = +m[2];
+      if (lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+        throw new Error('Coordinates must be within valid latitude and longitude ranges.');
+      }
+      return { lat, lon, label:`${m[1]}, ${m[2]}` };
+    }
     let url = `${GEO}?q=${encodeURIComponent(q)}&limit=1&lang=en`;
     if (bias) url += `&lat=${bias.lat}&lon=${bias.lon}`;
     const d = await fetchJSON(url);
@@ -132,6 +140,14 @@
     const label = [p.name, p.street && (p.housenumber ? `${p.housenumber} ${p.street}` : p.street), p.city || p.town || p.village, p.country]
       .filter((v, i, a) => v && a.indexOf(v) === i).join(', ');
     return { lon:ft.geometry.coordinates[0], lat:ft.geometry.coordinates[1], label };
+  }
+
+  function distanceBetween(a, b){
+    const rad = n => n * Math.PI / 180;
+    const dLat = rad(b.lat - a.lat), dLon = rad(b.lon - a.lon);
+    const lat1 = rad(a.lat), lat2 = rad(b.lat);
+    const h = Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
+    return 6371000 * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
   }
 
   // ---- formatting ----
@@ -149,7 +165,7 @@
     const h = Math.floor(mins / 60), r = mins % 60;
     return r ? `${h} h ${r} min` : `${h} h`;
   }
-  const ord = n => ['','1st','2nd','3rd'][n] || `${n}th`;
+  const ord = n => n % 100 >= 11 && n % 100 <= 13 ? `${n}th` : `${n}${({1:'st',2:'nd',3:'rd'})[n % 10] || 'th'}`;
 
   function instruction(s){
     const mv = s.maneuver, type = mv.type, mod = (mv.modifier || '').replace('-', ' ');
@@ -158,13 +174,15 @@
     const on = road ? ` onto ${road}` : '';
     const at = road ? ` on ${road}` : '';
     switch (type){
-      case 'depart':  return `Head ${mod || 'out'}${at}`;
-      case 'arrive':  return mod ? `Arrive: destination is on your ${mod}` : 'Arrive at destination';
+      case 'depart':  return `Start by heading ${mod || 'out'}${at}`;
+      case 'arrive':  return mod ? `You have arrived; the destination is on your ${mod}` : 'You have arrived at your destination';
       case 'turn':    return mod === 'straight' ? `Go straight${at}` : `Turn ${mod}${on}`;
+      case 'uturn':   return `Make a U-turn${on}`;
       case 'end of road': return `At the end of the road, turn ${mod}${on}`;
       case 'new name':
       case 'continue': return `Continue ${mod === 'straight' || !mod ? 'straight' : mod}${at}`;
       case 'merge':   return `Merge ${mod}${on}`;
+      case 'use lane': return `Follow the ${mod || 'indicated'} lane${at}`;
       case 'on ramp': return `Take the ramp ${mod}${on}`;
       case 'off ramp':return `Take the exit ${mod}${on}`;
       case 'fork':    return `Keep ${mod} at the fork${on}`;
@@ -175,11 +193,26 @@
       case 'exit roundabout':
       case 'exit rotary': return `Exit the roundabout${on}`;
       case 'notification': return `Continue${at}`;
-      default: return `${type} ${mod}${on}`.replace(/\s+/g, ' ').trim();
+      default: return `Continue${at}`;
     }
   }
 
   // ---- render ----
+  let currentStep = 0;
+  function selectStep(index){
+    const items = el.steps.querySelectorAll('li');
+    if (!items.length) return;
+    currentStep = Math.max(0, Math.min(index, items.length - 1));
+    items.forEach((item, i) => {
+      item.classList.toggle('current', i === currentStep);
+      if (i === currentStep) item.setAttribute('aria-current', 'step');
+      else item.removeAttribute('aria-current');
+    });
+    items[currentStep].scrollIntoView({ block:'nearest' });
+  }
+
+  window.textDirectionsNavigate = direction => selectStep(currentStep + (direction < 0 ? -1 : 1));
+
   function render(r, from, to){
     el.summary.replaceChildren();
     const b = document.createElement('b');
@@ -204,6 +237,7 @@
       }
       el.steps.append(li);
     });
+    selectStep(0);
     el.hint.hidden = false;
   }
 
@@ -242,24 +276,38 @@
   const setStatus = t => { el.status.textContent = t; };
   const busy = on => { el.go.disabled = on; el.gps.disabled = on; };
   let lastRoute = null;
+  const setNativeNavigation = available => {
+    if (window.DirectionsBridge) window.DirectionsBridge.setDirectionsAvailable(available);
+  };
 
   el.f.addEventListener('submit', async e => {
     e.preventDefault();
     const sq = el.start.value.trim(), eq = el.end.value.trim();
     if (!sq || !eq) return;
     busy(true);
+    lastRoute = null;
+    setNativeNavigation(false);
     el.summary.style.display = 'none'; el.steps.replaceChildren(); el.hint.hidden = true;
     try {
       setStatus('Finding locations…');
       const a = await geocode(sq);
       const b = await geocode(eq, a);               // bias destination toward start
+      const directDistance = distanceBetween(a, b);
+      if (directDistance > 100000) {
+        throw new Error('These places are over 100 km apart. Text Directions is designed for local city navigation; choose a closer destination.');
+      }
       setStatus('Calculating route…');
       const mode = el.mode.value;
       const url = `https://routing.openstreetmap.de/${ROUTE[mode]}/route/v1/driving/${a.lon},${a.lat};${b.lon},${b.lat}?steps=true&overview=false`;
       const d = await fetchJSON(url);
       if (d.code !== 'Ok' || !d.routes || !d.routes.length) throw new Error('No route found between these locations.');
-      lastRoute = { r:d.routes[0], from:a.label, to:b.label };
+      const route = d.routes[0];
+      if (route.distance > 150000 || route.distance > Math.max(30000, directDistance * 4)) {
+        throw new Error('The route is unusually long for local navigation. Check the starting point and destination.');
+      }
+      lastRoute = { r:route, from:a.label, to:b.label };
       render(lastRoute.r, a.label, b.label);
+      setNativeNavigation(true);
       setStatus('');
       remember(sq, eq, mode);
     } catch (err){
@@ -285,6 +333,7 @@
   el.clear.addEventListener('click', () => {
     el.start.value = ''; el.end.value = ''; setStatus('');
     el.summary.style.display = 'none'; el.steps.replaceChildren(); el.hint.hidden = true; lastRoute = null;
+    setNativeNavigation(false);
   });
 
   // ---- init ----
