@@ -4,6 +4,8 @@ import android.Manifest;
 import android.app.Activity;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
+import android.view.KeyEvent;
+import android.webkit.JavascriptInterface;
 import android.webkit.GeolocationPermissions;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -19,11 +21,20 @@ public class MainActivity extends Activity {
     private WebView web;
     private GeolocationPermissions.Callback pendingCallback;
     private String pendingOrigin;
+    private volatile boolean hasDirections;
+
+    public class DirectionsBridge {
+        @JavascriptInterface
+        public void setDirectionsAvailable(boolean available) {
+            hasDirections = available;
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         web = new WebView(this);
+        web.addJavascriptInterface(new DirectionsBridge(), "DirectionsBridge");
         setContentView(web);
 
         WebSettings s = web.getSettings();
@@ -64,6 +75,17 @@ public class MainActivity extends Activity {
         } else {
             web.loadUrl("https://appassets.androidplatform.net/assets/index.html");
         }
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (web != null && hasDirections
+                && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+            int direction = keyCode == KeyEvent.KEYCODE_VOLUME_UP ? 1 : -1;
+            web.evaluateJavascript("window.textDirectionsNavigate(" + direction + ")", null);
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
     }
 
     @Override
