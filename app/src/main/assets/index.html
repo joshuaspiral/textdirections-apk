@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#ffffff">
+<title>Text Directions</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<style>
+  /* E-Ink: pure black/white, no animation, no shadows, large touch targets */
+  *{box-sizing:border-box;border-radius:0}
+  html{-webkit-text-size-adjust:100%}
+  body{background:#fff;color:#000;font:20px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;margin:0;padding:16px;max-width:640px}
+  h1{font-size:24px;margin:0 0 14px;border-bottom:3px solid #000;padding-bottom:6px}
+  label{display:block;font-weight:700;margin:14px 0 4px}
+  input,select,button{width:100%;font:inherit;padding:12px;border:2px solid #000;background:#fff;color:#000;min-height:52px}
+  button{font-weight:700;cursor:pointer}
+  button.primary{background:#000;color:#fff;margin-top:18px}
+  button:active,button.primary:active{background:#fff;color:#000}
+  button:disabled{border-style:dashed;color:#000}
+  :focus-visible{outline:4px solid #000;outline-offset:2px}
+  .row{display:flex;gap:8px}
+  .row>*{flex:1}
+  .row>.narrow{flex:0 0 38%}
+  .gap{margin-top:8px}
+  #status{margin-top:16px;font-weight:700;min-height:1.4em}
+  #summary{display:none;margin-top:14px;padding:12px;border:3px solid #000}
+  #summary b{display:block;font-size:24px}
+  #summary span{display:block;font-size:17px;margin-top:4px;word-break:break-word}
+  ol{margin:16px 0 0;padding:0;list-style:none;counter-reset:s}
+  li{counter-increment:s;border-bottom:1px solid #000;padding:12px 0 12px 44px;position:relative;min-height:56px}
+  li::before{content:counter(s);position:absolute;left:0;top:12px;width:34px;height:34px;border:2px solid #000;text-align:center;font-weight:700;line-height:30px;font-size:16px}
+  li.done{text-decoration:line-through}
+  li.done::before{background:#000;color:#fff;text-decoration:none}
+  .dist{display:block;font-size:16px;font-weight:700;margin-top:2px}
+  .hint{font-size:15px;margin-top:10px}
+  details{margin-top:20px;border-top:2px solid #000;padding-top:10px}
+  summary{font-weight:700;min-height:44px;display:flex;align-items:center}
+  .chip{margin-top:8px;text-align:left;font-weight:400}
+  @media print{button,form,details,#status{display:none}}
+</style>
+</head>
+<body>
+<h1>Text Directions</h1>
+
+<form id="f" autocomplete="off">
+  <label for="start">From</label>
+  <input id="start" list="recent" placeholder="Address or place" required>
+  <button type="button" id="gps" class="gap">Use my location</button>
+
+  <label for="end">To</label>
+  <input id="end" list="recent" placeholder="Address or place" required>
+
+  <div class="row gap">
+    <button type="button" id="swap">Swap</button>
+    <button type="button" id="clear">Clear</button>
+  </div>
+
+  <label for="mode">Travel mode</label>
+  <select id="mode">
+    <option value="foot">Walking</option>
+    <option value="bike">Bicycle</option>
+    <option value="car">Car</option>
+  </select>
+
+  <label for="units">Units</label>
+  <select id="units">
+    <option value="km">Kilometres</option>
+    <option value="mi">Miles</option>
+  </select>
+
+  <button type="submit" id="go" class="primary">Get directions</button>
+</form>
+<datalist id="recent"></datalist>
+
+<div id="status" role="status" aria-live="polite"></div>
+<div id="summary"></div>
+<ol id="steps"></ol>
+<p class="hint" id="hint" hidden>Tap a step to mark it done.</p>
+
+<details id="hist">
+  <summary>Recent routes</summary>
+  <div id="histList"></div>
+</details>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const el = { f:$('f'), start:$('start'), end:$('end'), mode:$('mode'), units:$('units'),
+    go:$('go'), gps:$('gps'), swap:$('swap'), clear:$('clear'), status:$('status'),
+    summary:$('summary'), steps:$('steps'), hint:$('hint'), recent:$('recent'),
+    hist:$('hist'), histList:$('histList') };
+
+  // ---- storage (guarded: can be unavailable) ----
+  const store = {
+    get(k, d){ try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
+    set(k, v){ try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
+  };
+
+  // ---- API ----
+  // Photon (OSM geocoder, CORS-enabled) and the openstreetmap.de OSRM instances,
+  // which expose real foot/bike/car profiles (the project-osrm.org demo is car-only).
+  const GEO = 'https://photon.komoot.io/api/';
+  const ROUTE = { foot:'routed-foot', bike:'routed-bike', car:'routed-car' };
+
+  async function fetchJSON(url, ms = 15000){
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), ms);
+    try {
+      const r = await fetch(url, { signal: ctl.signal });
+      if (!r.ok) throw new Error(`Service error (${r.status})`);
+      return await r.json();
+    } catch (e) {
+      if (e.name === 'AbortError') throw new Error('Request timed out. Check your connection.');
+      if (e instanceof TypeError) throw new Error('Network unavailable.');
+      throw e;
+    } finally { clearTimeout(t); }
+  }
+
+  const COORD = /^\s*(-?\d{1,2}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)\s*$/;
+
+  async function geocode(q, bias){
+    const m = q.match(COORD);                       // allow raw "lat, lon"
+    if (m) return { lat:+m[1], lon:+m[2], label:`${m[1]}, ${m[2]}` };
+    let url = `${GEO}?q=${encodeURIComponent(q)}&limit=1&lang=en`;
+    if (bias) url += `&lat=${bias.lat}&lon=${bias.lon}`;
+    const d = await fetchJSON(url);
+    const ft = d.features && d.features[0];
+    if (!ft) throw new Error(`Location not found: "${q}"`);
+    const p = ft.properties || {};
+    const label = [p.name, p.street && (p.housenumber ? `${p.housenumber} ${p.street}` : p.street), p.city || p.town || p.village, p.country]
+      .filter((v, i, a) => v && a.indexOf(v) === i).join(', ');
+    return { lon:ft.geometry.coordinates[0], lat:ft.geometry.coordinates[1], label };
+  }
+
+  // ---- formatting ----
+  const useMi = () => el.units.value === 'mi';
+  function fmtDist(m){
+    if (useMi()){
+      const ft = m * 3.28084;
+      return ft < 528 ? `${Math.round(ft / 10) * 10} ft` : `${(m / 1609.344).toFixed(1)} mi`;
+    }
+    return m < 1000 ? `${Math.round(m / 10) * 10 || Math.round(m)} m` : `${(m / 1000).toFixed(1)} km`;
+  }
+  function fmtTime(s){
+    const mins = Math.max(1, Math.round(s / 60));
+    if (mins < 60) return `${mins} min`;
+    const h = Math.floor(mins / 60), r = mins % 60;
+    return r ? `${h} h ${r} min` : `${h} h`;
+  }
+  const ord = n => ['','1st','2nd','3rd'][n] || `${n}th`;
+
+  function instruction(s){
+    const mv = s.maneuver, type = mv.type, mod = (mv.modifier || '').replace('-', ' ');
+    const name = s.name || '', ref = s.ref || '';
+    const road = name && ref && !name.includes(ref) ? `${name} (${ref})` : (name || ref);
+    const on = road ? ` onto ${road}` : '';
+    const at = road ? ` on ${road}` : '';
+    switch (type){
+      case 'depart':  return `Head ${mod || 'out'}${at}`;
+      case 'arrive':  return mod ? `Arrive: destination is on your ${mod}` : 'Arrive at destination';
+      case 'turn':    return mod === 'straight' ? `Go straight${at}` : `Turn ${mod}${on}`;
+      case 'end of road': return `At the end of the road, turn ${mod}${on}`;
+      case 'new name':
+      case 'continue': return `Continue ${mod === 'straight' || !mod ? 'straight' : mod}${at}`;
+      case 'merge':   return `Merge ${mod}${on}`;
+      case 'on ramp': return `Take the ramp ${mod}${on}`;
+      case 'off ramp':return `Take the exit ${mod}${on}`;
+      case 'fork':    return `Keep ${mod} at the fork${on}`;
+      case 'roundabout':
+      case 'rotary':
+      case 'roundabout turn':
+        return mv.exit ? `At the roundabout, take the ${ord(mv.exit)} exit${on}` : `Enter the roundabout${on}`;
+      case 'exit roundabout':
+      case 'exit rotary': return `Exit the roundabout${on}`;
+      case 'notification': return `Continue${at}`;
+      default: return `${type} ${mod}${on}`.replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  // ---- render ----
+  function render(r, from, to){
+    el.summary.replaceChildren();
+    const b = document.createElement('b');
+    b.textContent = `${fmtDist(r.distance)} · ${fmtTime(r.duration)}`;
+    const s1 = document.createElement('span'); s1.textContent = `From: ${from}`;
+    const s2 = document.createElement('span'); s2.textContent = `To: ${to}`;
+    el.summary.append(b, s1, s2);
+    el.summary.style.display = 'block';
+
+    el.steps.replaceChildren();
+    r.legs[0].steps.forEach(st => {
+      const li = document.createElement('li');
+      li.tabIndex = 0;
+      li.setAttribute('role', 'checkbox');
+      li.setAttribute('aria-checked', 'false');
+      li.append(document.createTextNode(instruction(st)));
+      if (st.distance > 0){
+        const d = document.createElement('span');
+        d.className = 'dist';
+        d.textContent = `for ${fmtDist(st.distance)}`;
+        li.append(d);
+      }
+      el.steps.append(li);
+    });
+    el.hint.hidden = false;
+  }
+
+  function toggle(li){
+    const on = li.classList.toggle('done');
+    li.setAttribute('aria-checked', on);
+  }
+  el.steps.addEventListener('click', e => { const li = e.target.closest('li'); if (li) toggle(li); });
+  el.steps.addEventListener('keydown', e => {
+    if (e.key === ' ' || e.key === 'Enter'){ const li = e.target.closest('li'); if (li){ e.preventDefault(); toggle(li); } }
+  });
+
+  // ---- history ----
+  function refreshRecent(){
+    const h = store.get('hist', []);
+    const places = [...new Set(h.flatMap(x => [x.from, x.to]))].slice(0, 12);
+    el.recent.replaceChildren(...places.map(p => { const o = document.createElement('option'); o.value = p; return o; }));
+    el.histList.replaceChildren();
+    if (!h.length){ el.histList.textContent = 'No routes yet.'; return; }
+    h.forEach(x => {
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'chip';
+      b.textContent = `${x.from} → ${x.to} (${{foot:'walk',bike:'bike',car:'car'}[x.mode]})`;
+      b.onclick = () => { el.start.value = x.from; el.end.value = x.to; el.mode.value = x.mode; el.f.requestSubmit(); };
+      el.histList.append(b);
+    });
+  }
+  function remember(from, to, mode){
+    const h = store.get('hist', []).filter(x => !(x.from === from && x.to === to && x.mode === mode));
+    h.unshift({ from, to, mode });
+    store.set('hist', h.slice(0, 8));
+    refreshRecent();
+  }
+
+  // ---- actions ----
+  const setStatus = t => { el.status.textContent = t; };
+  const busy = on => { el.go.disabled = on; el.gps.disabled = on; };
+  let lastRoute = null;
+
+  el.f.addEventListener('submit', async e => {
+    e.preventDefault();
+    const sq = el.start.value.trim(), eq = el.end.value.trim();
+    if (!sq || !eq) return;
+    busy(true);
+    el.summary.style.display = 'none'; el.steps.replaceChildren(); el.hint.hidden = true;
+    try {
+      setStatus('Finding locations…');
+      const a = await geocode(sq);
+      const b = await geocode(eq, a);               // bias destination toward start
+      setStatus('Calculating route…');
+      const mode = el.mode.value;
+      const url = `https://routing.openstreetmap.de/${ROUTE[mode]}/route/v1/driving/${a.lon},${a.lat};${b.lon},${b.lat}?steps=true&overview=false`;
+      const d = await fetchJSON(url);
+      if (d.code !== 'Ok' || !d.routes || !d.routes.length) throw new Error('No route found between these locations.');
+      lastRoute = { r:d.routes[0], from:a.label, to:b.label };
+      render(lastRoute.r, a.label, b.label);
+      setStatus('');
+      remember(sq, eq, mode);
+    } catch (err){
+      setStatus(`Error: ${err.message}`);
+    } finally { busy(false); }
+  });
+
+  el.units.addEventListener('change', () => { store.set('units', el.units.value); if (lastRoute) render(lastRoute.r, lastRoute.from, lastRoute.to); });
+  el.mode.addEventListener('change', () => store.set('mode', el.mode.value));
+
+  el.gps.addEventListener('click', () => {
+    if (!navigator.geolocation){ setStatus('Error: location not supported on this device.'); return; }
+    setStatus('Getting GPS fix… (can take up to 30 s outdoors)');
+    busy(true);
+    navigator.geolocation.getCurrentPosition(
+      p => { el.start.value = `${p.coords.latitude.toFixed(6)}, ${p.coords.longitude.toFixed(6)}`; setStatus('Location set.'); busy(false); },
+      err => { setStatus(`Error: ${err.code === 1 ? 'location permission denied.' : 'could not get a location fix.'}`); busy(false); },
+      { enableHighAccuracy:true, timeout:30000, maximumAge:60000 }
+    );
+  });
+
+  el.swap.addEventListener('click', () => { [el.start.value, el.end.value] = [el.end.value, el.start.value]; });
+  el.clear.addEventListener('click', () => {
+    el.start.value = ''; el.end.value = ''; setStatus('');
+    el.summary.style.display = 'none'; el.steps.replaceChildren(); el.hint.hidden = true; lastRoute = null;
+  });
+
+  // ---- init ----
+  el.mode.value = store.get('mode', 'foot');
+  el.units.value = store.get('units', 'km');
+  refreshRecent();
+  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+})();
+</script>
+</body>
+</html>
